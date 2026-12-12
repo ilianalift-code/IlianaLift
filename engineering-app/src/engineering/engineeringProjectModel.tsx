@@ -318,7 +318,7 @@ export function removeEngineeringPart(project: EngineeringProjectModel, partId: 
   return { ...project, additionalParts: project.additionalParts.filter(part => part.id !== partId), featureHistory: (project.featureHistory || []).map(feature => feature.outputPartId === partId ? { ...feature, status: "removed" as const } : feature), revision: project.revision + 1, updatedAt: now };
 }
 
-export function deriveEngineeringProject(project: EngineeringProjectModel): EngineeringDerivedModel {
+export function deriveEngineeringProject(project: EngineeringProjectModel, anchorPartId?: string): EngineeringDerivedModel {
   const suppressedPartIds = new Set((project.featureHistory || []).filter(feature => feature.status === "suppressed" && feature.outputPartId).map(feature => feature.outputPartId as string));
   const activeAdditionalParts = project.additionalParts.filter(part => !suppressedPartIds.has(part.id));
   if (project.equipmentType === "elevator") {
@@ -329,7 +329,7 @@ export function deriveEngineeringProject(project: EngineeringProjectModel): Engi
       ...baseCadModel.parts.map((part: CadPart) => ({ ...part, ...project.partOverrides[part.id] })),
       ...activeAdditionalParts,
     ];
-    const parts = solveAssemblyKinematics(refreshSketchDrivenParts(solveCadConstraints(unconstrainedParts, project.constraints || []), project.sketches || []), project.joints || []).parts;
+    const parts = solveAssemblyKinematics(refreshSketchDrivenParts(solveCadConstraints(unconstrainedParts, project.constraints || []), project.sketches || []), project.joints || [], anchorPartId).parts;
     const minX = parts.reduce((value, part) => Math.min(value, part.x), 0), minY = parts.reduce((value, part) => Math.min(value, part.y), 0), minZ = parts.reduce((value, part) => Math.min(value, part.z), 0);
     const maxX = parts.reduce((value, part) => Math.max(value, part.x + part.width), baseCadModel.bounds.width), maxY = parts.reduce((value, part) => Math.max(value, part.y + part.depth), baseCadModel.bounds.depth), maxZ = parts.reduce((value, part) => Math.max(value, part.z + part.height), baseCadModel.bounds.height);
     const elevatorCadModel: LiftCadModel = { ...baseCadModel, parts: parts as CadPart[], bounds: { width: maxX - minX, depth: maxY - minY, height: maxZ - minZ } };
@@ -361,7 +361,7 @@ export function deriveEngineeringProject(project: EngineeringProjectModel): Engi
     ...baseParts.map(part => ({ ...part, ...project.partOverrides[part.id] })),
     ...activeAdditionalParts,
   ];
-  const parts = solveAssemblyKinematics(refreshSketchDrivenParts(solveCadConstraints(unconstrainedParts, project.constraints || []), project.sketches || []), project.joints || []).parts;
+  const parts = solveAssemblyKinematics(refreshSketchDrivenParts(solveCadConstraints(unconstrainedParts, project.constraints || []), project.sketches || []), project.joints || [], anchorPartId).parts;
   const baseBounds = { width: report.overallEnvelopeLengthMm, depth: width + 180, height: parameters.riseMm + parameters.pitDepthMm };
   const bounds = { width: parts.reduce((value, part) => Math.max(value, part.x + part.width), baseBounds.width), depth: parts.reduce((value, part) => Math.max(value, part.y + part.depth), baseBounds.depth), height: parts.reduce((value, part) => Math.max(value, part.z + part.height), baseBounds.height) };
   return {

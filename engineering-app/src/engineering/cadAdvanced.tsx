@@ -21,8 +21,68 @@ export function getAssemblyPartIds(assemblies: CadAssembly[], assemblyId: string
   const visit=(id:string)=>{if(visited.has(id))return;visited.add(id);const a=byId.get(id);if(!a)return;a.partIds.forEach(p=>result.add(p));assemblies.filter(child=>child.parentAssemblyId===id).forEach(child=>visit(child.id));};
   visit(assemblyId);return [...result];
 }
+export function getRigidAssemblyPartIds(parts: EngineeringPart[], assemblies: CadAssembly[], joints: CadJoint[], selectedPartIds: string[]): string[] {
+  const knownParts = new Set(parts.map(part => part.id));
+  const selected = new Set(selectedPartIds.filter(id => knownParts.has(id)));
+  if (!selected.size) return [];
+  const assembliesById = new Map(assemblies.map(assembly => [assembly.id, assembly]));
+  const assemblyIdsByPart = new Map<string, Set<string>>();
+  for (const assembly of assemblies) for (const partId of assembly.partIds) {
+    const memberships = assemblyIdsByPart.get(partId) || new Set<string>();
+    memberships.add(assembly.id);
+    assemblyIdsByPart.set(partId, memberships);
+  }
+  const addAssemblyTree = (assemblyId: string, visited = new Set<string>()) => {
+    if (visited.has(assemblyId)) return;
+    visited.add(assemblyId);
+    const assembly = assembliesById.get(assemblyId);
+    if (!assembly) return;
+    for (const partId of assembly.partIds) if (knownParts.has(partId)) selected.add(partId);
+    for (const child of assemblies) if (child.parentAssemblyId === assemblyId) addAssemblyTree(child.id, visited);
+  };
+  const addAssemblyAncestors = (assemblyId: string, visited = new Set<string>()) => {
+    if (visited.has(assemblyId)) return;
+    visited.add(assemblyId);
+    addAssemblyTree(assemblyId);
+    const parentId = assembliesById.get(assemblyId)?.parentAssemblyId;
+    if (parentId) addAssemblyAncestors(parentId, visited);
+  };
+  for (const partId of [...selected]) for (const assemblyId of assemblyIdsByPart.get(partId) || []) addAssemblyAncestors(assemblyId);
+  // Fixed joints define rigid subassemblies. Movable joints remain kinematic boundaries
+  // and are resolved by solveAssemblyKinematics after the parent transform is committed.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const joint of joints) {
+      if (joint.kind !== "fixed") continue;
+      if (selected.has(joint.parentPartId) && knownParts.has(joint.childPartId) && !selected.has(joint.childPartId)) {
+        selected.add(joint.childPartId); changed = true;
+      } else if (selected.has(joint.childPartId) && knownParts.has(joint.parentPartId) && !selected.has(joint.parentPartId)) {
+        selected.add(joint.parentPartId); changed = true;
+      }
+    }
+  }
+  return parts.filter(part => selected.has(part.id)).map(part => part.id);
+}
 export function moveAssemblyTree(parts: EngineeringPart[], assemblies: CadAssembly[], assemblyId: string, delta: { x: number; y: number; z: number }): EngineeringPart[] {
   return translateEngineeringParts(parts,getAssemblyPartIds(assemblies,assemblyId),delta);
+}
+
+export function getGroupTransformAnchorPartId(
+  parts: EngineeringPart[],
+  joints: CadJoint[],
+  transformedPartIds: string[],
+  fallbackPartId?: string,
+): string | undefined {
+  const known = new Set(parts.map(part => part.id));
+  const transformed = new Set(transformedPartIds.filter(id => known.has(id)));
+  if (!transformed.size) return fallbackPartId && known.has(fallbackPartId) ? fallbackPartId : parts[0]?.id;
+  const externalParents = joints
+    .filter(joint => transformed.has(joint.childPartId) && !transformed.has(joint.parentPartId) && known.has(joint.parentPartId))
+    .map(joint => joint.parentPartId);
+  if (externalParents.length) return externalParents[0];
+  if (fallbackPartId && known.has(fallbackPartId)) return fallbackPartId;
+  return parts.find(part => !transformed.has(part.id))?.id || [...transformed][0];
 }
 export function solveSketchConstraints<T extends CadSketch>(sketch:T,maxIterations=80,tolerance=1e-5):T {
   return solveSketchNumerically(sketch,maxIterations,tolerance);

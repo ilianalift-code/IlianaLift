@@ -9,7 +9,7 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
-    "test": "npx --yes vitest@3.2.4 run --globals src/lib/api.test.js ../cloudflare/worker/src/index.test.js ../cloudflare/worker/src/auth.test.js ../cloudflare/worker/src/preview-login-page.test.js ../cloudflare/worker/src/engineering-project-store.test.js tests/shaftWizardValidation.test.ts tests/escalatorWizardValidation.test.ts tests/cadKernelRegression.test.ts tests/persistentTopology.test.ts"
+    "test": "npx --yes vitest@3.2.4 run --globals src/lib/api.test.js ../cloudflare/worker/src/index.test.js ../cloudflare/worker/src/auth.test.js ../cloudflare/worker/src/preview-login-page.test.js ../cloudflare/worker/src/engineering-project-store.test.js tests/shaftWizardValidation.test.ts tests/escalatorWizardValidation.test.ts tests/cadKernelRegression.test.ts tests/planarLinkageReference.test.ts tests/persistentTopology.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.446.0",

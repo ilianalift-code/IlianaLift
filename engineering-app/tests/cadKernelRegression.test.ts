@@ -1,5 +1,6 @@
 /* global describe, expect, it */
-import { detectMeshInterferences, solveSketchNumerically, type CadKernelSketch } from "../src/engineering/cadKernel";
+import { detectMeshInterferences, detectSweptMeshInterferences, solveAssemblyKinematics, solveSketchNumerically, type CadJoint, type CadKernelSketch } from "../src/engineering/cadKernel";
+import { getGroupTransformAnchorPartId, getRigidAssemblyPartIds, translateEngineeringParts } from "../src/engineering/cadAdvanced";
 import type { EngineeringPart } from "../src/engineering/engineeringProjectModel";
 
 const lineSketch = (constraints: CadKernelSketch["constraints"]): CadKernelSketch => ({
@@ -72,6 +73,40 @@ describe("CAD kernel deterministic regression cases", () => {
     expect(first.solverStatus?.converged).toBe(false);
     expect(first.solverStatus?.residual).toBeGreaterThan(1e-5);
     expect(second.solverStatus).toEqual(first.solverStatus);
+  });
+
+
+  it("detects a mesh collision that occurs between clear motion endpoints", () => {
+    const start = [part("moving", 0, 10), part("obstacle", 50, 10)];
+    const end = [part("moving", 100, 10), part("obstacle", 50, 10)];
+    expect(detectMeshInterferences(start)).toEqual([]);
+    expect(detectMeshInterferences(end)).toEqual([]);
+    const swept = detectSweptMeshInterferences(start, end, { maxStepMm: 2 });
+    expect(swept).toHaveLength(1);
+    expect([swept[0].firstId, swept[0].secondId].sort()).toEqual(["moving", "obstacle"]);
+    expect(swept[0].sampleAlpha).toBeGreaterThan(0);
+    expect(swept[0].sampleAlpha).toBeLessThan(1);
+  });
+
+  it("expands a rigid group and keeps its external revolute and internal fixed joints satisfied after a group edit", () => {
+    const parts = [part("frame", 0, 20), part("arm", 0, 10), part("bracket", 10, 5)];
+    const joints: CadJoint[] = [
+      { id: "frame-arm-hinge", kind: "revolute", parentPartId: "frame", childPartId: "arm", offset: { x: 0, y: 0, z: 0 }, childOffset: { x: 0, y: 0, z: 0 }, axis: "z", value: 0 },
+      { id: "arm-bracket-fixed", kind: "fixed", parentPartId: "arm", childPartId: "bracket", offset: { x: 10, y: 0, z: 0 }, childOffset: { x: 0, y: 0, z: 0 }, axis: "z", rotationOffset: { x: 0, y: 0, z: 0 } },
+    ];
+    const groupIds = getRigidAssemblyPartIds(parts, [], joints, ["arm"]);
+    expect(groupIds).toEqual(["arm", "bracket"]);
+    const edited = translateEngineeringParts(parts, groupIds, { x: 15, y: 7, z: 0 });
+    const anchorId = getGroupTransformAnchorPartId(parts, joints, groupIds, groupIds[0]);
+    expect(anchorId).toBe("frame");
+    const solved = solveAssemblyKinematics(edited, joints, anchorId, { mode: "planar" });
+    expect(solved.status.solved).toBe(true);
+    expect(solved.status.jointDiagnostics?.every(item => item.state === "satisfied")).toBe(true);
+    expect(solved.parts.find(item => item.id === "frame")?.x).toBeCloseTo(0, 3);
+    expect(solved.parts.find(item => item.id === "arm")?.x).toBeCloseTo(0, 1);
+    expect(solved.parts.find(item => item.id === "bracket")?.x).toBeCloseTo(10, 1);
+    expect(joints[0].offset).toEqual({ x: 0, y: 0, z: 0 });
+    expect(joints[1].offset).toEqual({ x: 10, y: 0, z: 0 });
   });
 
   it("detects intersecting closed box meshes and reports the same pair on repeat runs", () => {

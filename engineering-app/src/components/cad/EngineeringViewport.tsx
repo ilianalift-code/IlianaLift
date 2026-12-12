@@ -4,14 +4,19 @@ import { TransformControls } from "three/addons/controls/TransformControls.js";
 import styles from "./EngineeringViewport.module.css";
 import type { EngineeringPart, EngineeringEquipmentType } from "../helpers/engineeringProjectModel";
 import { createExtrudedProfile, createRevolvedProfile } from "../helpers/cadKernel";
+import { getRigidAssemblyPartIds, type CadAssembly, type CadJoint } from "../helpers/cadAdvanced";
 
 type Props = {
   parts: EngineeringPart[];
   equipmentType: EngineeringEquipmentType;
   bounds: { width: number; depth: number; height: number };
   selectedPartId?: string;
-  onSelectPart?: (id: string) => void;
+  selectedPartIds?: string[];
+  assemblies?: CadAssembly[];
+  joints?: CadJoint[];
+  onSelectPart?: (id: string, additive?: boolean) => void;
   onTransformPart?: (id: string, patch: Partial<EngineeringPart>) => void;
+  onTransformParts?: (patches: Array<{ id: string; patch: Partial<EngineeringPart> }>) => void;
 };
 
 const colors: Record<string, string> = {
@@ -20,16 +25,17 @@ const colors: Record<string, string> = {
   handrail: "#e8d39b", landing: "#6e8799", drive: "#b78f3a", tension: "#8798a5", skirt: "#9baebc",
 };
 
-export default function EngineeringViewport({ parts, equipmentType, bounds, selectedPartId, onSelectPart, onTransformPart }: Props) {
+export default function EngineeringViewport({ parts, equipmentType, bounds, selectedPartId, selectedPartIds, assemblies = [], joints = [], onSelectPart, onTransformPart, onTransformParts }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const selectRef = useRef(onSelectPart);
   const transformRef = useRef(onTransformPart);
+  const transformPartsRef = useRef(onTransformParts);
   const [transformMode, setTransformMode] = useState<"translate" | "rotate" | "scale">("translate");
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [snapStepMm, setSnapStepMm] = useState(5);
   const activePart = parts.find(part => part.id === selectedPartId);
   const [error, setError] = useState("");
-  useEffect(() => { selectRef.current = onSelectPart; transformRef.current = onTransformPart; }, [onSelectPart, onTransformPart]);
+  useEffect(() => { selectRef.current = onSelectPart; transformRef.current = onTransformPart; transformPartsRef.current = onTransformParts; }, [onSelectPart, onTransformPart, onTransformParts]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -79,9 +85,9 @@ export default function EngineeringViewport({ parts, equipmentType, bounds, sele
     scene.add(axis);
 
     const selectable: THREE.Object3D[] = [];
-    const partMeshes = new Map<string, THREE.Mesh>();
+    const partMeshes = new Map<string, THREE.Mesh[]>();
     const addMesh = (part: EngineeringPart, geometry: THREE.BufferGeometry, x: number, y: number, z: number, rotationZ = 0) => {
-      const selected = part.id === selectedPartId;
+      const selected = part.id === selectedPartId || (selectedPartIds || []).includes(part.id);
       const material = new THREE.MeshStandardMaterial({
         color: selected ? "#ffd36e" : (part.color || colors[part.kind] || "#8fa6b8"),
         roughness: 0.62,
@@ -96,13 +102,13 @@ export default function EngineeringViewport({ parts, equipmentType, bounds, sele
       mesh.userData.partId = part.id;
       scene.add(mesh);
       selectable.push(mesh);
-      if (!partMeshes.has(part.id)) partMeshes.set(part.id, mesh);
+      const meshesForPart = partMeshes.get(part.id) || []; meshesForPart.push(mesh); partMeshes.set(part.id, meshesForPart);
       if (part.kind !== "shaft") {
         const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry), new THREE.LineBasicMaterial({ color: selected ? "#fff0bd" : "#d6e0e8", transparent: true, opacity: 0.55 }));
-        edges.position.copy(mesh.position);
-        edges.rotation.copy(mesh.rotation);
+        edges.position.set(0, 0, 0);
+        edges.rotation.set(0, 0, 0);
         edges.userData.partId = part.id;
-        scene.add(edges);
+        mesh.add(edges);
       }
     };
 
@@ -170,31 +176,48 @@ export default function EngineeringViewport({ parts, equipmentType, bounds, sele
       }
     });
 
-    const selectedPart = parts.find(part => part.id === selectedPartId);
-    const selectedMesh = selectedPartId ? partMeshes.get(selectedPartId) : undefined;
+    const selectedIds = selectedPartIds?.length ? selectedPartIds : (selectedPartId ? [selectedPartId] : []);
+    const hasEditableSelection = parts.some(part => selectedIds.includes(part.id) && part.editable);
+    const rigidGroupIds = getRigidAssemblyPartIds(parts, assemblies, joints, selectedIds);
+    const transformableParts = hasEditableSelection ? parts.filter(part => rigidGroupIds.includes(part.id) && (partMeshes.get(part.id)?.length || 0) > 0) : [];
+    const transformGroup = new THREE.Group();
+    const pivot = new THREE.Vector3();
+    if (transformableParts.length) {
+      for (const part of transformableParts) pivot.add(new THREE.Vector3((part.x + part.width / 2) * unit, (part.z + part.height / 2) * unit, (part.y + part.depth / 2) * unit));
+      pivot.divideScalar(transformableParts.length);
+      transformGroup.position.copy(pivot);
+      scene.add(transformGroup);
+      for (const part of transformableParts) for (const mesh of partMeshes.get(part.id) || []) transformGroup.attach(mesh);
+    }
     const transformControls = new TransformControls(camera, renderer.domElement);
     transformControls.setMode(transformMode);
     transformControls.setSize(0.82);
-    if (selectedMesh && selectedPart?.editable) transformControls.attach(selectedMesh);
+    if (transformableParts.length) transformControls.attach(transformGroup);
     scene.add(transformControls.getHelper());
     transformControls.setTranslationSnap(snapEnabled ? Math.max(0.1, snapStepMm) * unit : null);
     transformControls.setRotationSnap(snapEnabled ? THREE.MathUtils.degToRad(15) : null);
     transformControls.setScaleSnap(snapEnabled ? 0.05 : null);
     transformControls.addEventListener("dragging-changed", event => {
-      if (!event.value && selectedMesh && selectedPart) {
-        const width = Math.max(1, selectedPart.width * selectedMesh.scale.x);
-        const depth = Math.max(1, selectedPart.depth * selectedMesh.scale.z);
-        const height = Math.max(1, selectedPart.height * selectedMesh.scale.y);
-        transformRef.current?.(selectedPart.id, {
-          x: selectedMesh.position.x / unit - width / 2,
-          y: selectedMesh.position.z / unit - depth / 2,
-          z: selectedMesh.position.y / unit - height / 2,
+      if (event.value || !transformableParts.length) return;
+      const patches = transformableParts.map(part => {
+        const originalCenter = new THREE.Vector3((part.x + part.width / 2) * unit, (part.z + part.height / 2) * unit, (part.y + part.depth / 2) * unit);
+        const nextCenter = transformGroup.localToWorld(originalCenter.sub(pivot.clone()));
+        const width = Math.max(0.001, part.width * transformGroup.scale.x);
+        const height = Math.max(0.001, part.height * transformGroup.scale.y);
+        const depth = Math.max(0.001, part.depth * transformGroup.scale.z);
+        const originalRotation = (partMeshes.get(part.id)?.[0]?.quaternion || new THREE.Quaternion()).clone();
+        const nextRotation = transformGroup.quaternion.clone().multiply(originalRotation);
+        const euler = new THREE.Euler().setFromQuaternion(nextRotation, "XYZ");
+        return { id: part.id, patch: {
+          x: nextCenter.x / unit - width / 2,
+          y: nextCenter.z / unit - depth / 2,
+          z: nextCenter.y / unit - height / 2,
           width, depth, height,
-          rotationX: selectedMesh.rotation.x,
-          rotationY: selectedMesh.rotation.y,
-          rotationZ: selectedMesh.rotation.z,
-        });
-      }
+          rotationX: euler.x, rotationY: euler.y, rotationZ: euler.z,
+        } };
+      });
+      if (transformPartsRef.current) transformPartsRef.current(patches);
+      else if (patches.length === 1) transformRef.current?.(patches[0].id, patches[0].patch);
     });
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
@@ -221,7 +244,7 @@ export default function EngineeringViewport({ parts, equipmentType, bounds, sele
       pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
       const hit = raycaster.intersectObjects(selectable, true).find(item => item.object.userData.partId);
-      if (hit?.object.userData.partId) selectRef.current?.(String(hit.object.userData.partId));
+      if (hit?.object.userData.partId) selectRef.current?.(String(hit.object.userData.partId), event.shiftKey || event.ctrlKey || event.metaKey);
     };
     const onWheel = (event: WheelEvent) => { event.preventDefault(); radius = Math.max(radiusBase * 0.45, Math.min(radiusBase * 4, radius * Math.exp(event.deltaY * 0.001))); positionCamera(); };
     renderer.domElement.addEventListener("pointerdown", onDown);
@@ -260,7 +283,7 @@ export default function EngineeringViewport({ parts, equipmentType, bounds, sele
       renderer.dispose();
       if (renderer.domElement.parentElement === host) host.removeChild(renderer.domElement);
     };
-  }, [parts, equipmentType, bounds.width, bounds.depth, bounds.height, selectedPartId, transformMode, snapEnabled, snapStepMm]);
+  }, [parts, equipmentType, bounds.width, bounds.depth, bounds.height, selectedPartId, selectedPartIds, assemblies, joints, transformMode, snapEnabled, snapStepMm]);
 
   return <div className={styles.frame}>
     <div className={styles.toolbar}>
@@ -271,9 +294,9 @@ export default function EngineeringViewport({ parts, equipmentType, bounds, sele
       <div className={styles.toolGroup}><label className={styles.snapLabel}><input type="checkbox" checked={snapEnabled} onChange={event => setSnapEnabled(event.target.checked)}/> Snap</label>
       <label className={styles.snapLabel}>گام mm <input className={styles.snapInput} type="number" min="0.1" step="0.5" value={snapStepMm} onChange={event => setSnapStepMm(Math.max(0.1, Number(event.target.value) || 0.1))}/></label>
       {activePart && <div className={styles.coordinateGroup}><b>{activePart.name}</b>{(["x","y","z"] as const).map(axis=><label key={axis}>{axis.toUpperCase()} <input key={activePart.id + "-" + axis + "-" + activePart[axis]} type="number" defaultValue={activePart[axis]} disabled={!activePart.editable} onBlur={event=>{const value=Number(event.target.value);if(Number.isFinite(value)&&value!==activePart[axis])transformRef.current?.(activePart.id,{[axis]:value});}}/></label>)}</div>}
-      <small>کشیدن قطعه: ویرایش · فضای خالی: چرخش دوربین · چرخ ماوس: بزرگ‌نمایی</small></div>
+      <small>{selectedPartIds?.length ? `${selectedPartIds.length} قطعه انتخاب شده` : activePart ? "۱ قطعه انتخاب شده" : "بدون انتخاب"} · Shift+کلیک: افزودن/حذف از انتخاب · فضای خالی: چرخش دوربین · چرخ ماوس: بزرگ‌نمایی</small></div>
     </div>
     <div className={styles.viewport} ref={hostRef}>{error && <div className={styles.error}>{error}</div>}</div>
-    <div className={styles.footer}><span>ابعاد مرجع: {Math.round(bounds.width).toLocaleString("fa-IR")} × {Math.round(bounds.depth).toLocaleString("fa-IR")} × {Math.round(bounds.height).toLocaleString("fa-IR")} mm</span><span>{parts.length} جزء در اسمبلی · واحد مدل: mm</span></div>
+    <div className={styles.footer}><span>ابعاد مرجع: {Math.round(bounds.width).toLocaleString("fa-IR")} × {Math.round(bounds.depth).toLocaleString("fa-IR")} × {Math.round(bounds.height).toLocaleString("fa-IR")} mm</span><span>{parts.length} جزء در اسمبلی · {selectedPartIds?.length || (selectedPartId ? 1 : 0)} انتخاب · واحد مدل: mm</span></div>
   </div>;
 }

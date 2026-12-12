@@ -22,6 +22,7 @@ export type CadJoint = {
   parentPartId: string;
   childPartId: string;
   offset: { x: number; y: number; z: number };
+  childOffset?: { x: number; y: number; z: number };
   axis: "x" | "y" | "z";
   value?: number;
   secondaryValue?: number;
@@ -326,6 +327,40 @@ function matrixRank(input:number[][],epsilon=1e-8):number{
   }
   return rank;
 }
+function matrixConditionRatio(input: number[][]): number {
+  const rowCount = input.length, columnCount = input[0]?.length || 0;
+  if (!rowCount || !columnCount) return 1;
+  const normalized = input.map(row => {
+    const length = Math.sqrt(row.reduce((sum, value) => sum + value * value, 0));
+    return row.map(value => value / Math.max(length, 1e-12));
+  });
+  const gram = Array.from({ length: rowCount }, (_, i) => Array.from({ length: rowCount }, (_, j) =>
+    normalized[i].reduce((sum, value, k) => sum + value * normalized[j][k], 0)
+  ));
+  for (let iteration = 0; iteration < Math.min(1500, rowCount * rowCount * 30); iteration++) {
+    let p = 0, q = 0, largest = 0;
+    for (let i = 0; i < rowCount; i++) for (let j = i + 1; j < rowCount; j++) {
+      if (Math.abs(gram[i][j]) > largest) { largest = Math.abs(gram[i][j]); p = i; q = j; }
+    }
+    if (largest < 1e-12) break;
+    const angle = 0.5 * Math.atan2(2 * gram[p][q], gram[q][q] - gram[p][p]);
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const app = gram[p][p], aqq = gram[q][q], apq = gram[p][q];
+    gram[p][p] = c * c * app - 2 * s * c * apq + s * s * aqq;
+    gram[q][q] = s * s * app + 2 * s * c * apq + c * c * aqq;
+    gram[p][q] = gram[q][p] = 0;
+    for (let k = 0; k < rowCount; k++) if (k !== p && k !== q) {
+      const akp = gram[k][p], akq = gram[k][q];
+      gram[k][p] = gram[p][k] = c * akp - s * akq;
+      gram[k][q] = gram[q][k] = s * akp + c * akq;
+    }
+  }
+  const eigenvalues = gram.map((row, index) => Math.max(0, row[index]));
+  const largest = Math.max(...eigenvalues);
+  const smallest = Math.min(...eigenvalues);
+  return largest > 1e-14 ? Math.sqrt(smallest / largest) : 0;
+}
+
 export function solveSketchNumerically<T extends CadKernelSketch>(source:T,maxIterations=100,tolerance=1e-5):T{
   const sketch=cloneSketch(source);
   const vars:Variable[]=[];
@@ -409,20 +444,8 @@ export type CadJointIssue = { jointId: string; code: "missing-part" | "self-link
 
 export function validateCadJoints(parts: EngineeringPart[], joints: CadJoint[]): CadJointIssue[] {
   const partIds = new Set(parts.map(part => part.id));
-  const parentByChild = new Map<string, string>();
-  const accepted: CadJoint[] = [];
   const issues: CadJointIssue[] = [];
-  const hasPath = (from: string, target: string): boolean => {
-    const stack = [from], seen = new Set<string>();
-    while (stack.length) {
-      const current = stack.pop()!;
-      if (current === target) return true;
-      if (seen.has(current)) continue;
-      seen.add(current);
-      accepted.filter(joint => joint.parentPartId === current).forEach(joint => stack.push(joint.childPartId));
-    }
-    return false;
-  };
+  const seenIds = new Set<string>();
   for (const joint of joints) {
     if (!partIds.has(joint.parentPartId) || !partIds.has(joint.childPartId)) {
       issues.push({ jointId: joint.id, code: "missing-part", message: "قطعه والد یا فرزند اتصال در مدل موجود نیست." });
@@ -432,21 +455,30 @@ export function validateCadJoints(parts: EngineeringPart[], joints: CadJoint[]):
       issues.push({ jointId: joint.id, code: "self-link", message: "یک قطعه نمی‌تواند به خودش متصل شود." });
       continue;
     }
-    if (parentByChild.has(joint.childPartId)) {
-      issues.push({ jointId: joint.id, code: "duplicate-parent", message: "برای این قطعه بیش از یک اتصال والد تعریف شده است." });
+    if (seenIds.has(joint.id)) {
+      issues.push({ jointId: joint.id, code: "duplicate-parent", message: "شناسه اتصال تکراری است و باید یکتا باشد." });
       continue;
     }
-    if (hasPath(joint.childPartId, joint.parentPartId)) {
-      issues.push({ jointId: joint.id, code: "cycle", message: "این اتصال چرخه‌ای در گراف مونتاژ ایجاد می‌کند." });
-      continue;
+    seenIds.add(joint.id);
+    if (![joint.offset.x, joint.offset.y, joint.offset.z].every(Number.isFinite)) {
+      issues.push({ jointId: joint.id, code: "duplicate-parent", message: "مختصات آفست اتصال باید عددی و متناهی باشد." });
     }
-    parentByChild.set(joint.childPartId, joint.parentPartId);
-    accepted.push(joint);
+    if (joint.childOffset && ![joint.childOffset.x, joint.childOffset.y, joint.childOffset.z].every(Number.isFinite)) {
+      issues.push({ jointId: joint.id, code: "duplicate-parent", message: "مختصات آفست محور روی قطعه فرزند باید عددی و متناهی باشد." });
+    }
+    if (joint.value !== undefined && !Number.isFinite(joint.value)) {
+      issues.push({ jointId: joint.id, code: "duplicate-parent", message: "پارامتر حرکتی اتصال معتبر نیست." });
+    }
   }
+  // Closed loops and multiple constraints between the same pair are intentionally
+  // retained for the numerical solver; rank and residual diagnostics decide whether
+  // they are redundant, solvable, or contradictory.
   return issues;
 }
 
-export type CadKinematicStatus = { solved: boolean; jointCount: number; movableDof: number; issues: CadJointIssue[]; message: string };
+export type CadJointResidual = { jointId: string; residual: number; state: "satisfied" | "violated" };
+export type CadLoopDiagnostic = { jointIds: string[]; residual: number; state: "satisfied" | "inconsistent" };
+export type CadKinematicStatus = { solved: boolean; jointCount: number; movableDof: number; issues: CadJointIssue[]; message: string; equationCount?: number; redundantEquations?: number; constraintState?: "under-constrained" | "fully-constrained" | "redundant" | "inconsistent"; jointDiagnostics?: CadJointResidual[]; referenceMobility?: { expected: number; observed: number; matches: boolean; jointKind: CadJoint["kind"] }; mechanismDiagnostics?: { componentCount: number; independentLoopCount: number; loops: CadLoopDiagnostic[]; fourBarCandidates: Array<{ partIds: string[]; jointIds: string[]; expectedPlanarDof: number; observedDof: number; matches: boolean }> }; singularity?: { state: "regular" | "near-singular" | "singular" | "indeterminate"; currentRank: number; perturbedRank: number; rankDrop: number; conditionRatio: number } };
 
 export function applyCadJoints(parts: EngineeringPart[], joints: CadJoint[]): EngineeringPart[] {
   const result = parts.map(part => ({ ...part }));
@@ -500,7 +532,51 @@ export function applyCadJoints(parts: EngineeringPart[], joints: CadJoint[]): En
   return result;
 }
 
-export function solveAssemblyKinematics(parts: EngineeringPart[], joints: CadJoint[]): { parts: EngineeringPart[]; status: CadKinematicStatus & { residual: number; iterations: number; jacobianRank: number; degreesOfFreedom: number } } {
+function analyzeAssemblyGraph(parts: EngineeringPart[], joints: CadJoint[], jointDiagnostics: CadJointResidual[], dof: number) {
+  const parent = new Map(parts.map(part => [part.id, part.id]));
+  const find = (id: string): string => { const p = parent.get(id); if (!p || p === id) return id; const root = find(p); parent.set(id, root); return root; };
+  const tree = new Map<string, Array<{ partId: string; jointId: string }>>(parts.map(part => [part.id, []]));
+  const loops: CadLoopDiagnostic[] = [];
+  const pathBetween = (start: string, end: string): string[] => {
+    const queue: Array<{ id: string; joints: string[] }> = [{ id: start, joints: [] }], visited = new Set([start]);
+    while (queue.length) { const item = queue.shift()!; if (item.id === end) return item.joints;
+      for (const edge of tree.get(item.id) || []) if (!visited.has(edge.partId)) { visited.add(edge.partId); queue.push({ id: edge.partId, joints: [...item.joints, edge.jointId] }); }
+    } return [];
+  };
+  const diagnostics = new Map(jointDiagnostics.map(item => [item.jointId, item]));
+  let independentLoopCount = 0;
+  for (const joint of joints) {
+    if (!parent.has(joint.parentPartId) || !parent.has(joint.childPartId)) continue;
+    const a = find(joint.parentPartId), b = find(joint.childPartId);
+    if (a !== b) { parent.set(a, b); tree.get(joint.parentPartId)?.push({ partId: joint.childPartId, jointId: joint.id }); tree.get(joint.childPartId)?.push({ partId: joint.parentPartId, jointId: joint.id }); }
+    else {
+      independentLoopCount++;
+      const jointIds = [...pathBetween(joint.parentPartId, joint.childPartId), joint.id];
+      const residual = Math.sqrt(jointIds.reduce((sum, id) => sum + (diagnostics.get(id)?.residual || 0) ** 2, 0));
+      loops.push({ jointIds, residual, state: residual <= 0.05 ? "satisfied" : "inconsistent" });
+    }
+  }
+  const roots = new Set(parts.map(part => find(part.id)));
+  const fourBarCandidates: Array<{ partIds: string[]; jointIds: string[]; expectedPlanarDof: number; observedDof: number; matches: boolean }> = [];
+  for (const root of roots) {
+    const componentParts = parts.filter(part => find(part.id) === root);
+    const componentIds = new Set(componentParts.map(part => part.id));
+    const componentJoints = joints.filter(joint => componentIds.has(joint.parentPartId) && componentIds.has(joint.childPartId));
+    if (roots.size === 1 && componentParts.length === 4 && componentJoints.length === 4 && componentJoints.every(joint => joint.kind === "revolute")) {
+      const worldAxes = componentJoints.map(joint => {
+        const parentPart = componentParts.find(part => part.id === joint.parentPartId)!;
+        const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(parentPart.rotationX || 0, parentPart.rotationY || 0, parentPart.rotationZ || 0, "XYZ"));
+        const axis = new THREE.Vector3(joint.axis === "x" ? 1 : 0, joint.axis === "y" ? 1 : 0, joint.axis === "z" ? 1 : 0);
+        return axis.applyQuaternion(rotation).normalize();
+      });
+      const axesParallel = worldAxes.every(axis => Math.abs(axis.dot(worldAxes[0])) >= 0.999);
+      if (axesParallel) fourBarCandidates.push({ partIds: componentParts.map(part => part.id), jointIds: componentJoints.map(joint => joint.id), expectedPlanarDof: 1, observedDof: dof, matches: dof === 1 });
+    }
+  }
+  return { componentCount: roots.size, independentLoopCount, loops, fourBarCandidates };
+}
+
+export function solveAssemblyKinematics(parts: EngineeringPart[], joints: CadJoint[], anchorPartId?: string, options: { mode?: "spatial" | "planar" } = {}): { parts: EngineeringPart[]; status: CadKinematicStatus & { residual: number; iterations: number; jacobianRank: number; degreesOfFreedom: number } } {
   const result = parts.map(part => ({ ...part }));
   if (!result.length) return { parts: result, status: { solved: true, jointCount: 0, movableDof: 0, issues: [], residual: 0, iterations: 0, jacobianRank: 0, degreesOfFreedom: 0, message: "مونتاژ خالی است." } };
   const byId = new Map(result.map(part => [part.id, part]));
@@ -516,7 +592,7 @@ export function solveAssemblyKinematics(parts: EngineeringPart[], joints: CadJoi
     }
     return true;
   });
-  const rootId = result[0].id;
+  const rootId = anchorPartId && byId.has(anchorPartId) ? anchorPartId : result[0].id;
   type PoseVariable = { partId: string; axis: "x" | "y" | "z" | "rx" | "ry" | "rz" };
   const variables: PoseVariable[] = [];
   for (const part of result) if (part.id !== rootId) {
@@ -538,9 +614,14 @@ export function solveAssemblyKinematics(parts: EngineeringPart[], joints: CadJoi
     else part.rotationZ = value;
   };
   const poseQuaternion = (part: EngineeringPart) => new THREE.Quaternion().setFromEuler(new THREE.Euler(part.rotationX || 0, part.rotationY || 0, part.rotationZ || 0, "XYZ"));
-  const residualVector = (): number[] => {
+  const planarMode = options.mode === "planar";
+  const residualVector = (sourceJoints: CadJoint[] = valid): number[] => {
     const values: number[] = [];
-    for (const joint of valid) {
+    if (planarMode && sourceJoints === valid) {
+      const anchor = byId.get(rootId)!;
+      for (const part of result) if (part.id !== rootId) values.push(part.z - anchor.z, (part.rotationX || 0) - (anchor.rotationX || 0), (part.rotationY || 0) - (anchor.rotationY || 0));
+    }
+    for (const joint of sourceJoints) {
       const parent = byId.get(joint.parentPartId)!, child = byId.get(joint.childPartId)!;
       const parentQ = poseQuaternion(parent), childQ = poseQuaternion(child);
       const localAxis = new THREE.Vector3(joint.axis === "x" ? 1 : 0, joint.axis === "y" ? 1 : 0, joint.axis === "z" ? 1 : 0);
@@ -556,10 +637,13 @@ export function solveAssemblyKinematics(parts: EngineeringPart[], joints: CadJoi
         if (length > 1e-9) offset.multiplyScalar((joint.value || 0) / length);
       }
       const target = new THREE.Vector3(parent.x, parent.y, parent.z).add(offset.applyQuaternion(parentQ));
-      const delta = new THREE.Vector3(child.x, child.y, child.z).sub(target);
-      if (joint.kind === "distance") values.push(new THREE.Vector3(child.x - parent.x, child.y - parent.y, child.z - parent.z).length() - (joint.value || 0));
+      const childOffset = new THREE.Vector3(joint.childOffset?.x || 0, joint.childOffset?.y || 0, joint.childOffset?.z || 0);
+      const childPivot = new THREE.Vector3(child.x, child.y, child.z).add(childOffset.applyQuaternion(childQ));
+      const delta = childPivot.sub(target);
+      if (joint.kind === "distance") values.push(delta.length() - (joint.value || 0));
+      else if (planarMode && joint.kind === "revolute") values.push(delta.x, delta.y);
       else if (joint.kind === "planar") values.push(delta.dot(worldAxis));
-      else if (joint.kind === "cylindrical") {
+      else if (joint.kind === "cylindrical" || joint.kind === "slider" || joint.kind === "screw") {
         const u = basisU.clone().applyQuaternion(parentQ), v = basisV.clone().applyQuaternion(parentQ);
         values.push(delta.dot(u), delta.dot(v));
       } else values.push(delta.x, delta.y, delta.z);
@@ -572,7 +656,7 @@ export function solveAssemblyKinematics(parts: EngineeringPart[], joints: CadJoi
       } else if (["revolute", "cylindrical", "screw", "planar", "gear", "belt"].includes(joint.kind)) {
         const childAxis = localAxis.clone().applyQuaternion(childQ).normalize();
         const alignment = new THREE.Vector3().crossVectors(worldAxis, childAxis);
-        values.push(alignment.x * 200, alignment.y * 200, alignment.z * 200);
+        if (!(planarMode && joint.kind === "revolute")) values.push(alignment.x * 200, alignment.y * 200, alignment.z * 200);
         if (joint.kind === "gear" || joint.kind === "belt" || joint.kind === "screw") {
           const relative = parentQ.clone().invert().multiply(childQ).normalize();
           const projection = new THREE.Vector3(relative.x, relative.y, relative.z).dot(localAxis);
@@ -600,32 +684,39 @@ export function solveAssemblyKinematics(parts: EngineeringPart[], joints: CadJoi
   let residuals = residualVector();
   const norm = (values: number[]) => Math.sqrt(values.reduce((sum, value) => sum + value * value, 0));
   let residual = norm(residuals), iterations = 0, jacobian: number[][] = [];
-  const maxIterations = 45, tolerance = 0.05, epsilon = 1e-4;
+  const maxIterations = 80, tolerance = 0.05, epsilon = 1e-4;
+  let damping = 1e-2;
+  const buildJacobian = () => variables.map(variable => {
+    const before = get(variable);
+    const step = variable.axis === "x" || variable.axis === "y" || variable.axis === "z" ? epsilon : epsilon * 0.1;
+    set(variable, before + step); const plus = residualVector();
+    set(variable, before - step); const minus = residualVector();
+    set(variable, before);
+    return residuals.map((value, index) => ((plus[index] ?? value) - (minus[index] ?? value)) / (2 * step));
+  });
   for (; iterations < maxIterations && residual > tolerance && variables.length && residuals.length; iterations++) {
-    jacobian = variables.map(variable => {
-      const before = get(variable);
-      set(variable, before + epsilon);
-      const shifted = residualVector();
-      set(variable, before);
-      return residuals.map((value, index) => ((shifted[index] ?? value) - value) / epsilon);
-    });
+    jacobian = buildJacobian();
     const gradient = variables.map((_, i) => residuals.reduce((sum, value, j) => sum + jacobian[i][j] * value, 0));
     const normal = variables.map((_, i) => variables.map((_, k) =>
-      residuals.reduce((sum, _value, j) => sum + jacobian[i][j] * jacobian[k][j], 0) + (i === k ? 1e-3 : 0)
+      residuals.reduce((sum, _value, j) => sum + jacobian[i][j] * jacobian[k][j], 0) +
+      (i === k ? damping * Math.max(1, residuals.reduce((sum, _value, j) => sum + jacobian[i][j] ** 2, 0)) : 0)
     ));
     const delta = solveLinear(normal, gradient.map(value => -value));
-    if (!delta) break;
+    if (!delta || delta.some(value => !Number.isFinite(value))) break;
     const before = variables.map(get);
-    let accepted = false, scale = 1;
-    for (let attempt = 0; attempt < 9; attempt++, scale *= .5) {
-      variables.forEach((variable, index) => {
-        const limit = variable.axis === "x" || variable.axis === "y" || variable.axis === "z" ? 500 : .35;
-        set(variable, before[index] + Math.max(-limit, Math.min(limit, (delta[index] || 0) * scale)));
-      });
-      const next = residualVector(), nextNorm = norm(next);
-      if (nextNorm < residual) { residuals = next; residual = nextNorm; accepted = true; break; }
+    const limits = variables.map(variable => variable.axis === "x" || variable.axis === "y" || variable.axis === "z" ? 250 : 0.2);
+    const scaled = delta.map((value, index) => Math.max(-limits[index], Math.min(limits[index], value)));
+    variables.forEach((variable, index) => set(variable, before[index] + scaled[index]));
+    const candidate = residualVector(), candidateNorm = norm(candidate);
+    if (Number.isFinite(candidateNorm) && candidateNorm < residual) {
+      const improvement = residual - candidateNorm;
+      residuals = candidate; residual = candidateNorm;
+      damping = Math.max(1e-9, damping * (improvement > residual * 0.25 ? 0.35 : 0.7));
+    } else {
+      variables.forEach((variable, index) => set(variable, before[index]));
+      damping = Math.min(1e9, damping * 8);
+      if (damping >= 1e8) break;
     }
-    if (!accepted) { variables.forEach((variable, index) => set(variable, before[index])); break; }
   }
   residuals = residualVector(); residual = norm(residuals);
   jacobian = variables.map(variable => {
@@ -635,15 +726,49 @@ export function solveAssemblyKinematics(parts: EngineeringPart[], joints: CadJoi
   });
   const rows = residuals.map((_, row) => variables.map((_, column) => jacobian[column]?.[row] || 0));
   const rank = matrixRank(rows), degreesOfFreedom = Math.max(0, variables.length - rank);
+  const equationCount = residuals.length;
+  const redundantEquations = Math.max(0, equationCount - rank);
+  const jointDiagnostics: CadJointResidual[] = valid.map(joint => {
+    const jointValues = residualVector([joint]);
+    const jointResidual = Math.sqrt(jointValues.reduce((sum, value) => sum + value * value, 0));
+    return { jointId: joint.id, residual: jointResidual, state: jointResidual <= tolerance ? "satisfied" : "violated" };
+  });
+  const mechanismDiagnostics = analyzeAssemblyGraph(result, valid, jointDiagnostics, degreesOfFreedom);
   const solved = issues.length === 0 && residual <= tolerance;
+  const constraintState = !solved ? "inconsistent" :
+    degreesOfFreedom > 0 ? "under-constrained" :
+    redundantEquations > 0 ? "redundant" : "fully-constrained";
+  const currentRank = rank;
+  const beforePerturbation = variables.map(get);
+  variables.forEach((variable, index) => set(variable, beforePerturbation[index] + (variable.axis === "x" || variable.axis === "y" || variable.axis === "z" ? 0.01 : 1e-4) * (index % 2 ? -1 : 1)));
+  const perturbedResiduals = residualVector();
+  const perturbedJacobian = variables.map(variable => {
+    const before = get(variable), step = variable.axis === "x" || variable.axis === "y" || variable.axis === "z" ? 1e-3 : 1e-5;
+    set(variable, before + step); const plus = residualVector();
+    set(variable, before - step); const minus = residualVector(); set(variable, before);
+    return perturbedResiduals.map((value, index) => ((plus[index] ?? value) - (minus[index] ?? value)) / (2 * step));
+  });
+  const perturbedRank = matrixRank(perturbedResiduals.map((_, row) => variables.map((_, column) => perturbedJacobian[column]?.[row] || 0)));
+  variables.forEach((variable, index) => set(variable, beforePerturbation[index]));
+  const rankDrop = Math.max(0, perturbedRank - currentRank);
+  const conditionRatio = matrixConditionRatio(rows);
+  const singularity = { state: rankDrop > 0 || conditionRatio < 0.005 ? "near-singular" as const : currentRank < Math.min(variables.length, residuals.length) && degreesOfFreedom === 0 ? "indeterminate" as const : "regular" as const, currentRank, perturbedRank, rankDrop, conditionRatio };
   return {
     parts: result,
     status: {
       solved, jointCount: valid.length, movableDof: degreesOfFreedom, issues,
       residual, iterations, jacobianRank: rank, degreesOfFreedom,
+      equationCount, redundantEquations, constraintState, jointDiagnostics, mechanismDiagnostics, singularity,
+      ...(result.length === 2 && valid.length === 1 ? (() => {
+        const expectedByKind: Partial<Record<CadJoint["kind"], number>> = { fixed: 0, revolute: 1, slider: 1, cylindrical: 2, planar: 3, ball: 3, distance: 5, screw: 1 };
+        const expected = expectedByKind[valid[0].kind];
+        return expected === undefined ? {} : { referenceMobility: { expected, observed: degreesOfFreedom, matches: expected === degreesOfFreedom, jointKind: valid[0].kind } };
+      })() : {}),
       message: issues.length ? "برخی اتصالات به قطعات ناموجود یا اتصال خودارجاعی اشاره می‌کنند." :
-        solved ? "حل عددی قیود مونتاژ همگرا شد؛ چرخه‌ها و چند اتصال روی یک قطعه در دستگاه معادلات لحاظ شدند." :
-        "حل‌گر به تلرانس همگرایی نرسید؛ مقدار باقیمانده و وضعیت قیود باید بازبینی شود."
+        constraintState === "inconsistent" ? "مجموعه قیود به‌طور همزمان ارضا نشده است؛ اتصال‌های دارای باقیمانده بالا را بررسی کنید." :
+        constraintState === "redundant" ? "حل عددی همگرا شد، اما بخشی از معادلات افزونه‌اند و باید از نظر طراحی بررسی شوند." :
+        constraintState === "under-constrained" ? "حل عددی همگرا شد، اما مجموعه هنوز درجه آزادی باقی‌مانده دارد." :
+        "حل عددی قیود مونتاژ همگرا شد و مجموعه نسبت به قطعه لنگر کاملاً مقید است."
     }
   };
 }
@@ -651,10 +776,75 @@ export type CadMotionFrame = {
   index: number;
   driverValue: number;
   parts: EngineeringPart[];
-  status: CadKinematicStatus & { residual: number; iterations: number; jacobianRank: number; degreesOfFreedom: number };
+  status: CadKinematicStatus & { residual: number; iterations: number; jacobianRank: number; degreesOfFreedom: number; motionContinuityDelta?: number; collisionPairs?: Array<{ firstId: string; secondId: string; method: "mesh-bvh" | "mesh-containment" }>; collisionCount?: number; sweptCollisionPairs?: CadSweptCollisionPair[]; degreesOfFreedomDelta?: number };
 };
 
-export function simulateAssemblyMotion(parts: EngineeringPart[], joints: CadJoint[], driverJointId: string, fromValue: number, toValue: number, frameCount = 24): CadMotionFrame[] {
+
+export type CadSweptCollisionPair = { firstId: string; secondId: string; method: "mesh-bvh" | "mesh-containment"; sampleAlpha: number };
+
+export function detectSweptMeshInterferences(
+  previousParts: EngineeringPart[],
+  currentParts: EngineeringPart[],
+  options: { maxStepMm?: number; maxAngularStepRad?: number; maxSamples?: number } = {},
+): CadSweptCollisionPair[] {
+  const previousById = new Map(previousParts.map(part => [part.id, part]));
+  const common = currentParts.filter(part => previousById.has(part.id));
+  if (!common.length) return [];
+  const maxSamples = Math.max(1, Math.min(512, Math.floor(options.maxSamples || 256)));
+  let maxPathDistance = 0, maxAngle = 0, minFeature = Infinity, maxDimensionChange = 0;
+  for (const current of common) {
+    const previous = previousById.get(current.id)!;
+    const dx = current.x - previous.x, dy = current.y - previous.y, dz = current.z - previous.z;
+    const q0 = new THREE.Quaternion().setFromEuler(new THREE.Euler(previous.rotationX || 0, previous.rotationY || 0, previous.rotationZ || 0, "XYZ"));
+    const q1 = new THREE.Quaternion().setFromEuler(new THREE.Euler(current.rotationX || 0, current.rotationY || 0, current.rotationZ || 0, "XYZ"));
+    const angle = q0.angleTo(q1);
+    const radius = 0.5 * Math.max(
+      Math.hypot(previous.width, previous.depth, previous.height),
+      Math.hypot(current.width, current.depth, current.height),
+    );
+    maxPathDistance = Math.max(maxPathDistance, Math.hypot(dx, dy, dz) + angle * radius);
+    maxAngle = Math.max(maxAngle, angle);
+    minFeature = Math.min(minFeature, previous.width, previous.depth, previous.height, current.width, current.depth, current.height);
+    maxDimensionChange = Math.max(maxDimensionChange,
+      Math.abs(current.width - previous.width), Math.abs(current.depth - previous.depth), Math.abs(current.height - previous.height));
+  }
+  const maxStepMm = Math.max(0.1, options.maxStepMm ?? Math.max(0.5, Math.min(5, minFeature * 0.5)));
+  const maxAngularStepRad = Math.max(0.005, options.maxAngularStepRad ?? Math.PI / 36);
+  const requestedSteps = Math.max(1, Math.ceil(maxPathDistance / maxStepMm), Math.ceil(maxAngle / maxAngularStepRad), Math.ceil(maxDimensionChange / maxStepMm));
+  const steps = Math.min(maxSamples, requestedSteps);
+  const collisions = new Map<string, CadSweptCollisionPair>();
+  for (let index = 0; index <= steps; index++) {
+    const alpha = index / steps;
+    const interpolated = currentParts.map(current => {
+      const previous = previousById.get(current.id);
+      if (!previous) return { ...current };
+      const startQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(previous.rotationX || 0, previous.rotationY || 0, previous.rotationZ || 0, "XYZ"));
+      const endQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(current.rotationX || 0, current.rotationY || 0, current.rotationZ || 0, "XYZ"));
+      const rotation = startQ.slerp(endQ, alpha);
+      const euler = new THREE.Euler().setFromQuaternion(rotation, "XYZ");
+      return {
+        ...current,
+        x: previous.x + (current.x - previous.x) * alpha,
+        y: previous.y + (current.y - previous.y) * alpha,
+        z: previous.z + (current.z - previous.z) * alpha,
+        width: previous.width + (current.width - previous.width) * alpha,
+        depth: previous.depth + (current.depth - previous.depth) * alpha,
+        height: previous.height + (current.height - previous.height) * alpha,
+        rotationX: euler.x, rotationY: euler.y, rotationZ: euler.z,
+      };
+    });
+    for (const pair of detectMeshInterferences(interpolated)) {
+      const ids = [pair.first.id, pair.second.id].sort();
+      const key = ids.join("|");
+      if (!collisions.has(key)) collisions.set(key, {
+        firstId: pair.first.id, secondId: pair.second.id, method: pair.method, sampleAlpha: alpha,
+      });
+    }
+  }
+  return [...collisions.values()];
+}
+
+export function simulateAssemblyMotion(parts: EngineeringPart[], joints: CadJoint[], driverJointId: string, fromValue: number, toValue: number, frameCount = 24, options: { mode?: "spatial" | "planar" } = {}): CadMotionFrame[] {
   const driver = joints.find(joint => joint.id === driverJointId);
   if (!driver) throw new Error("اتصال محرک برای شبیه‌سازی پیدا نشد.");
   if (!["revolute", "slider", "screw"].includes(driver.kind)) throw new Error("برای محرک حرکت فقط اتصال لولایی، کشویی یا پیچی پشتیبانی می‌شود.");
@@ -662,15 +852,29 @@ export function simulateAssemblyMotion(parts: EngineeringPart[], joints: CadJoin
   const count = Math.max(2, Math.min(180, Math.floor(frameCount)));
   const frames: CadMotionFrame[] = [];
   let seed = parts.map(part => ({ ...part }));
+  let failedAt: number | null = null;
   for (let index = 0; index < count; index++) {
     const ratio = index / (count - 1);
     const driverValue = fromValue + (toValue - fromValue) * ratio;
     const frameJoints = joints.map(joint => joint.id === driverJointId
-      ? { ...joint, value: driverValue, motionDriven: joint.kind === "revolute" }
+      ? { ...joint, value: driverValue, motionDriven: true }
       : joint);
-    const solved = solveAssemblyKinematics(seed, frameJoints);
-    frames.push({ index, driverValue, parts: solved.parts.map(part => ({ ...part })), status: solved.status });
-    seed = solved.parts;
+    const solved = solveAssemblyKinematics(seed, frameJoints, driver.parentPartId, options);
+    const continuity = index === 0 ? 0 : Math.sqrt(solved.parts.reduce((sum, part, partIndex) => {
+      const previous = seed[partIndex];
+      if (!previous || previous.id !== part.id) return sum;
+      return sum + (part.x-previous.x)**2 + (part.y-previous.y)**2 + (part.z-previous.z)**2;
+    }, 0));
+    const frameCollisions = detectMeshInterferences(solved.parts);
+    const collisionPairs = frameCollisions.map(pair => ({ firstId: pair.first.id, secondId: pair.second.id, method: pair.method }));
+    const sweptCollisionPairs = index > 0 && solved.status.solved
+      ? detectSweptMeshInterferences(seed, solved.parts)
+      : collisionPairs.map(pair => ({ ...pair, sampleAlpha: 1 }));
+    const degreesOfFreedomDelta = index > 0 ? solved.status.degreesOfFreedom - (frames[index - 1].status.degreesOfFreedom || 0) : 0;
+    const frameStatus = { ...solved.status, motionContinuityDelta: continuity, collisionPairs, collisionCount: collisionPairs.length, sweptCollisionPairs, degreesOfFreedomDelta, ...(failedAt === null && !solved.status.solved ? { motionFailure: true } : {}) };
+    if (!solved.status.solved && failedAt === null) failedAt = index;
+    frames.push({ index, driverValue, parts: solved.parts.map(part => ({ ...part })), status: frameStatus });
+    if (solved.status.solved) seed = solved.parts;
   }
   return frames;
 }
